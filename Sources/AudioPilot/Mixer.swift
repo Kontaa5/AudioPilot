@@ -44,6 +44,7 @@ final class Mixer: ObservableObject {
     @Published private(set) var conflictApp: String?
     @Published private(set) var healing = false
     @Published private(set) var switchGuard: SwitchGuard?
+    @Published private(set) var outputMuted = false      // Standard-Ausgabe stumm oder auf 0 (Menüleisten-Symbol, Issue #4)
     @Published private(set) var bluetooth: [BTDevice] = []
     @Published private(set) var connecting: String?
     @Published private(set) var customIcon: NSImage?
@@ -79,6 +80,9 @@ final class Mixer: ObservableObject {
     private var knownDevices: Set<AudioDeviceID> = []
     private var handledOutput: AudioDeviceID = 0         // zuletzt behandelte Standard-Ausgabe (refreshDevices allein reicht nicht)
     private var handledWasHeadphones = false
+    private var knownUIDs: Set<String> = []              // anwesende Ausgaben (per UID – IDs ändern sich z. B. bei AirPods)
+    private var goneAt: [String: Date] = [:]             // wann eine Ausgabe verschwunden ist (kurzes Flackern ≠ neues Gerät)
+    private var listened: Set<AudioDeviceID> = []        // Geräte mit Stumm-/Lautstärke-Listener
     private var quietUntil = Date().addingTimeInterval(3)  // kein Pausieren/Popup direkt nach Start
     private var manualUntil = Date.distantPast              // Wechsel per Klick im Menü → kein Schutz nötig
     private var wantBluetooth: String?                      // gerade verbundene Kopfhörer → sofort dorthin wechseln
@@ -94,6 +98,7 @@ final class Mixer: ObservableObject {
         knownDevices = Set(outputs.map(\.id))
         handledOutput = defaultOutput
         handledWasHeadphones = currentOutput?.isHeadphones ?? false
+        knownUIDs = Set(outputs.map(\.uid))
         CA.listen(CA.system, kAudioHardwarePropertyDevices) { [weak self] in self?.devicesChanged() }
         CA.listen(CA.system, kAudioHardwarePropertyDefaultOutputDevice) { [weak self] in self?.defaultChanged() }
         CA.listen(CA.system, kAudioHardwarePropertyDefaultInputDevice) { [weak self] in self?.refreshDevices() }
@@ -241,6 +246,12 @@ final class Mixer: ObservableObject {
         inputs = Devices.inputs()
         defaultOutput = Devices.defaultOutput
         defaultInput = Devices.defaultInput
+        if defaultOutput != 0, listened.insert(defaultOutput).inserted {
+            // Stumm/Lautstärke per Tastatur oder Kontrollzentrum sofort im Symbol zeigen (nicht erst beim nächsten Tick).
+            for sel in [kAudioDevicePropertyMute, kAudioDevicePropertyVolumeScalar] {
+                CA.listen(defaultOutput, sel, CA.output) { [weak self] in self?.refreshVolumes() }
+            }
+        }
         refreshVolumes()
         learnDevices()
     }
@@ -252,12 +263,21 @@ final class Mixer: ObservableObject {
         var iv: [AudioDeviceID: Float] = [:]
         for d in inputs { iv[d.id] = Devices.volume(d.id, input: true) }
         if iv != inputVolumes { inputVolumes = iv }
+        let m = Devices.isMuted(defaultOutput) || currentVolume <= 0.001
+        if m != outputMuted { outputMuted = m }
     }
 
     private func devicesChanged() {
         let before = knownDevices
+        let oldDefaultUID = currentOutput?.uid
         refreshDevices()
         knownDevices = Set(outputs.map(\.id))
+        let beforeUIDs = knownUIDs
+        knownUIDs = Set(outputs.map(\.uid))
+        for u in beforeUIDs.subtracting(knownUIDs) { goneAt[u] = Date() }
+        // Wirklich neu = vorher nicht da und nicht nur kurz weg gewesen (AirPods wechseln beim Umschalten oft die ID).
+        let fresh = outputs.filter { !beforeUIDs.contains($0.uid) && Date().timeIntervalSince(goneAt[$0.uid] ?? .distantPast) > 15 }
+        let defaultGone = oldDefaultUID.map { !knownUIDs.contains($0) } ?? false
         // Das Geräte-Event kommt oft vor dem Standard-Ausgabe-Event – Wechsel trotzdem behandeln.
         if defaultOutput != handledOutput { defaultChanged() }
         // Unsere eigenen Aggregates lösen das Event auch aus – nur echte Änderungen zählen (sonst Endlosschleife).
@@ -267,8 +287,7 @@ final class Mixer: ObservableObject {
         if menuVisible { refreshBluetooth() }
 
         guard Date() > quietUntil else { return }
-        let added = outputs.filter { !before.contains($0.id) }
-        let removed = !before.subtracting(knownDevices).isEmpty
+        let added = fresh
         // macOS wechselt bei AirPods oft selbst – kurz warten, dann passend reagieren.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
             guard let self else { return }
@@ -278,10 +297,12 @@ final class Mixer: ObservableObject {
                 self.wantBluetooth = nil
                 self.selectOutput(d.id)
             } else if self.settings.autoSwitch, let best = self.bestOutput(), best.id != Devices.defaultOutput,
-                      removed || added.contains(where: { $0.id == best.id }) {
+                      defaultGone || added.contains(where: { $0.uid == best.uid }) {
+                // Nur wenn das gewählte Gerät weg ist oder das wichtigste neu dazukommt – sonst bleibt die eigene Wahl
+                // (vorher: jedes Geräte-Flackern → zurück zu den AirPods, Issue #2).
                 Devices.setDefaultOutput(best.id)   // automatisch → Schutz greift in defaultChanged
             }
-            for dev in added where self.outputs.contains(dev) {
+            for dev in added where self.outputs.contains(where: { $0.uid == dev.uid }) {
                 let active = Devices.defaultOutput == dev.id
                 // Monitor über Hub/DisplayPort: oft „ausgewählt, aber stumm“ → einmal anstoßen.
                 if active && dev.isMonitor && self.settings.autoHeal { self.nudge() }
@@ -300,10 +321,15 @@ final class Mixer: ObservableObject {
         refreshDevices()
         guard defaultOutput != handledOutput else { return }
         handledOutput = defaultOutput
-        // Kopfhörer → Lautsprecher schützt immer, auch per Klick: genau da würde es laut losgehen.
-        let toSpeakers = handledWasHeadphones && currentOutput?.isHeadphones == false
-        handledWasHeadphones = currentOutput?.isHeadphones ?? false
-        let automatic = Date() > quietUntil && (Date() > manualUntil || toSpeakers)
+        // Wechsel zwischen Kopfhörern und Lautsprechern schützt immer, auch per Klick (Issue #2):
+        // Richtung Lautsprecher würde es laut losgehen, Richtung AirPods soll die Musik anhalten.
+        let isHead = currentOutput?.isHeadphones ?? false
+        let crossing = handledWasHeadphones != isHead
+        let toSpeakers = handledWasHeadphones && !isHead
+        handledWasHeadphones = isHead
+        let manual = Date() <= manualUntil
+        let automatic = Date() > quietUntil && (!manual || crossing)
+        log.notice("Ausgabe → \(self.currentOutput?.name ?? "?", privacy: .private) [\(isHead ? "Kopfhörer" : "Lautsprecher", privacy: .public)] (\(manual ? "Klick" : "von selbst", privacy: .public)\(crossing ? ", Kopfhörer-Wechsel" : "", privacy: .public)) → Schutz: \(automatic ? "ja" : "nein", privacy: .public)")
         if case .muted(let id) = switchGuard, id != defaultOutput { Devices.setMute(id, false); switchGuard = nil }
         if automatic { protectAfterSwitch() }
         if toSpeakers { capVolume(defaultOutput) }
@@ -316,7 +342,7 @@ final class Mixer: ObservableObject {
         guard settings.switchAction != .nothing, let dev = currentOutput,
               !dev.isHeadphones || settings.pauseOnHeadphones else { return }
         let carried = switchGuard?.paused ?? []   // schon pausierte Player nicht vergessen (Weiterspielen)
-        guard !carried.isEmpty || apps.contains(where: \.isPlaying) else { return }
+        guard !carried.isEmpty || apps.contains(where: \.isPlaying) else { log.notice("Schutz: nichts spielt"); return }
         releaseGuard(resume: false)
         if carried.isEmpty && settings.switchAction == .mute && !dev.isHeadphones && Devices.canMute(dev.id) {
             Devices.setMute(dev.id, true)
@@ -544,7 +570,11 @@ final class Mixer: ObservableObject {
     /// Sonst entsteht eine Schleife: Neubau alle paar Sekunden schaltet die App jedes Mal kurz stumm → Knacksen (Issue #1).
     private func watchdog() {
         guard settings.autoHeal else { return }
+        let playing = Set(apps.filter(\.isPlaying).map(\.id))
         for (id, t) in taps {
+            // Spielt die App gerade nichts, läuft der Callback oft gar nicht an – das ist kein Fehler
+            // (sonst Neubau-Schleife für ruhige Apps wie PowerChime, Issue #1/#2).
+            guard playing.contains(id) else { stalls[id] = nil; continue }
             let c = t.params.callbacks.load(ordering: .relaxed)
             guard let prev = stalls[id], prev.seen == c else {
                 if stalls[id] != nil { restarts[id] = nil }   // läuft wieder → Pause zurücksetzen

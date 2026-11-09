@@ -67,8 +67,9 @@ enum CA {
         return AudioObjectSetPropertyData(obj, &a, 0, nil, UInt32(MemoryLayout<T>.size), &v)
     }
 
-    static func listen(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector, _ block: @escaping () -> Void) {
-        var a = addr(sel)
+    static func listen(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector,
+                       _ scope: AudioObjectPropertyScope = global, _ block: @escaping () -> Void) {
+        var a = addr(sel, scope)
         AudioObjectAddPropertyListenerBlock(obj, &a, .main) { _, _ in block() }
     }
 }

@@ -14,6 +14,8 @@ struct AudioPilotApp: App {
                 Image(systemName: "speaker.slash.fill")
             } else if mixer.callActive && mixer.settings.callBoostOn {
                 Image(systemName: "phone.and.waveform.fill")
+            } else if mixer.outputMuted {
+                Image(systemName: "speaker.slash.fill")   // stumm bzw. 0 % (Issue #4)
             } else if mixer.settings.iconFollowsDevice, let d = mixer.currentOutput, d.isHeadphones {
                 Image(systemName: d.symbol)   // Kopfhörer bzw. AirPods / Pro / Max
             } else if mixer.settings.menuIcon == Settings.customIcon, let icon = mixer.customIcon {

@@ -68,7 +68,7 @@ struct MenuView: View {
         let out = mixer.defaultOutput
         let vol = mixer.volumes[out] ?? mixer.settings.softMaster
         return VStack(alignment: .leading, spacing: 0) {
-            VolumeRow(value: vol, symbol: speakerSymbol(vol)) { mixer.setVolume(device: out, $0) }
+            VolumeRow(value: vol, symbol: mixer.outputMuted ? "speaker.slash.fill" : speakerSymbol(vol)) { mixer.setVolume(device: out, $0) }
                 .help(mixer.volumes[out] == nil ? "Software-Lautstärke (Gerät hat keinen eigenen Regler)" : "Lautstärke")
 
             SectionTitle("Ausgabe")
@@ -245,23 +245,15 @@ private struct AppRow: View {
         let effects = (s.eq.on && !s.eq.isNeutral) || s.comp.on
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Button { mixer.update(app) { $0.muted.toggle() } } label: {
-                    ZStack {
-                        if let icon = app.icon { Image(nsImage: icon).resizable() } else { IconCircle(symbol: "app.fill", active: false) }
-                        if s.muted {
-                            Circle().fill(.black.opacity(0.55))
-                            Image(systemName: "speaker.slash.fill").font(.system(size: 9, weight: .bold)).foregroundStyle(.white)
-                        }
-                    }
-                    .frame(width: 22, height: 22)
-                    .opacity(app.isPlaying || s.muted ? 1 : 0.55)
+                Group {
+                    if let icon = app.icon { Image(nsImage: icon).resizable() } else { IconCircle(symbol: "app.fill", active: false) }
                 }
-                .buttonStyle(.plain)
-                .help(s.muted ? "Ton an" : "Stumm")
+                .frame(width: 22, height: 22)
+                .opacity(app.isPlaying ? 1 : 0.55)
 
                 let player = MediaControl.handles(app.id)
                 Text(verbatim: app.name).font(.system(size: 12)).lineLimit(1).truncationMode(.tail)
-                    .frame(width: player ? 70 : 96, alignment: .leading)   // 70 + Knopf 18 + Abstand 8 = 96 → Regler bündig
+                    .frame(width: player ? 62 : 88, alignment: .leading)   // 62 + Knopf 18 + Abstand 8 = 88 → Regler bündig
                     .help(routed ? (mixer.targetDevice(app)?.name ?? app.name) : app.name)
 
                 if player {
@@ -281,6 +273,17 @@ private struct AppRow: View {
                     .help(playing ? "Pausieren" : "Abspielen")
                     .onChange(of: app.isPlaying) { _, now in if now == optimistic { optimistic = nil } }
                 }
+
+                // Eigener Stumm-Knopf pro App (Issue #3), wie das Lautsprecher-Symbol beim Hauptregler.
+                Button { mixer.update(app) { $0.muted.toggle() } } label: {
+                    Image(systemName: s.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(s.muted ? AnyShapeStyle(Color.red) : AnyShapeStyle(.secondary))
+                        .frame(width: 18, height: 22).contentShape(Rectangle())
+                        .animation(nil, value: s.muted)
+                }
+                .buttonStyle(.plain)
+                .help(s.muted ? "Ton an" : "Stumm")
 
                 MeterReader(meters: mixer.meters, appID: app.id) { level in
                     ThinSlider(value: s.volume, range: 0...mixer.settings.maxBoost, mark: 1, level: level) { v in
