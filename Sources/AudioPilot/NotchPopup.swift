@@ -11,9 +11,35 @@ final class NotchPopup {
     private var panel: NSPanel?
     private var model: PopupModel?
     private var hideWork: DispatchWorkItem?
+    private var reshow: (() -> Void)?          // dasselbe Popup neu platzieren
+    private var screenWork: DispatchWorkItem?
+
+    /// Monitor an/ab oder andere Auflösung: Position und Notch-Größe stimmen nicht mehr (Issue #5) –
+    /// das Popup „Ton an“ bleibt ja stehen, bis man klickt. Kurz warten, bis macOS fertig umgebaut hat, dann neu platzieren.
+    private init() {
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.panel != nil else { return }
+                self.screenWork?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, self.panel != nil else { return }
+                    self.reshow?()
+                }
+                self.screenWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+            }
+        }
+    }
 
     func show(symbol: String, title: String, subtitle: String, action: (title: String, run: () -> Void)? = nil, duration: Double = 6) {
+        show(symbol: symbol, title: title, subtitle: subtitle, action: action, duration: duration, animate: true)
+    }
+
+    private func show(symbol: String, title: String, subtitle: String, action: (title: String, run: () -> Void)?, duration: Double, animate: Bool) {
         hide(animated: false)
+        reshow = { [weak self] in
+            self?.show(symbol: symbol, title: title, subtitle: subtitle, action: action, duration: duration, animate: false)
+        }
         guard let screen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? NSScreen.main else { return }
         let notch = max(screen.safeAreaInsets.top, 32)
         var notchWidth: CGFloat = 200
@@ -41,7 +67,11 @@ final class NotchPopup {
         p.orderFrontRegardless()
         panel = p
         model = m
-        DispatchQueue.main.async { withAnimation(.spring(response: 0.5, dampingFraction: 0.72)) { m.isOpen = true } }
+        if animate {
+            DispatchQueue.main.async { withAnimation(.spring(response: 0.5, dampingFraction: 0.72)) { m.isOpen = true } }
+        } else {
+            m.isOpen = true   // nur neu platziert – nicht noch einmal aufspringen
+        }
         let work = DispatchWorkItem { [weak self] in self?.hide() }
         hideWork = work
         if duration.isFinite { DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work) }
@@ -49,6 +79,8 @@ final class NotchPopup {
 
     func hide(animated: Bool = true) {
         hideWork?.cancel()
+        screenWork?.cancel()
+        reshow = nil
         guard let p = panel else { return }
         panel = nil
         let m = model
@@ -140,7 +172,9 @@ private struct PopupView: View {
                         .background(Capsule().fill(.white)).foregroundStyle(.black)
                 }.buttonStyle(.plain)
                 Button(action: onClose) {
+                    // Klickfläche größer als das kleine ✕ (vorher nur die Striche selbst – fühlte sich „kleiner als das X“ an).
                     Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(.white.opacity(0.55))
+                        .frame(width: 24, height: 24).contentShape(Rectangle())
                 }.buttonStyle(.plain)
             } else {
                 Text(verbatim: subtitle).font(.system(size: 13)).foregroundStyle(.white.opacity(0.65)).lineLimit(1)

@@ -184,6 +184,9 @@ struct Settings: Codable, Equatable {
     mutating func clamp() {
         func c(_ v: Float, _ lo: Float, _ hi: Float, _ d: Float) -> Float { v.isFinite ? min(max(v, lo), hi) : d }
         maxBoost = [2, 3, 4].contains(maxBoost) ? maxBoost : 4
+        // Wie zur Laufzeit (`Mixer.update`): Keys max. 512 Zeichen, höchstens 500 Apps.
+        apps = apps.filter { !$0.key.isEmpty && $0.key.count <= 512 }
+        if apps.count > 500 { apps = Dictionary(uniqueKeysWithValues: apps.sorted { $0.key < $1.key }.prefix(500).map { ($0.key, $0.value) }) }
         for k in apps.keys {
             guard var a = apps[k] else { continue }
             a.volume = c(a.volume, 0, maxBoost, 1)

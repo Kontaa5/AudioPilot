@@ -7,25 +7,29 @@ enum MediaControl {
 
     static func handles(_ bundleID: String) -> Bool { players.contains(bundleID) }
 
-    /// Pausiert nur, was gerade spielt. Gibt zurück, welche Apps pausiert wurden (zum Weiterspielen).
-    static func pauseAll() -> [String] {
-        players.filter { id in
-            guard !NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty else { return false }
-            let script = """
-            tell application id "\(id)"
-                if player state is playing then
-                    pause
-                    return true
-                end if
-                return false
-            end tell
-            """
-            var err: NSDictionary?
-            return NSAppleScript(source: script)?.executeAndReturnError(&err).booleanValue ?? false
+    /// Alle AppleScripts laufen nacheinander auf dieser einen Queue (nie auf dem Main-Thread, nie parallel).
+    private static let queue = DispatchQueue(label: "AudioPilot.media", qos: .userInitiated)
+
+    /// Pausiert nur, was gerade spielt. `done` (Main-Thread) bekommt, welche Apps pausiert wurden (zum Weiterspielen).
+    static func pauseAll(_ done: @escaping @MainActor ([String]) -> Void) {
+        queue.async {
+            let ids = players.filter { id in
+                guard !NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty else { return false }
+                let script = """
+                tell application id "\(id)"
+                    if player state is playing then
+                        pause
+                        return true
+                    end if
+                    return false
+                end tell
+                """
+                var err: NSDictionary?
+                return NSAppleScript(source: script)?.executeAndReturnError(&err).booleanValue ?? false
+            }
+            DispatchQueue.main.async { MainActor.assumeIsolated { done(ids) } }
         }
     }
-
-    private static let queue = DispatchQueue(label: "AudioPilot.media", qos: .userInitiated)
 
     /// Play/Pause für den Knopf im Menü (nur Spotify/Musik, nur wenn sie laufen).
     /// Im Hintergrund: Apple Events können dauern, das Menü soll nicht hängen.
@@ -37,10 +41,13 @@ enum MediaControl {
         }
     }
 
+    /// Im Hintergrund (wie `playPause`): Apple Events können dauern.
     static func resume(_ ids: [String]) {
-        for id in ids where players.contains(id) && !NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty {
-            var err: NSDictionary?
-            NSAppleScript(source: #"tell application id "\#(id)" to play"#)?.executeAndReturnError(&err)
+        queue.async {
+            for id in ids where players.contains(id) && !NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty {
+                var err: NSDictionary?
+                NSAppleScript(source: #"tell application id "\#(id)" to play"#)?.executeAndReturnError(&err)
+            }
         }
     }
 }

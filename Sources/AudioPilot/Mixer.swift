@@ -85,6 +85,9 @@ final class Mixer: ObservableObject {
     private var listened: Set<AudioDeviceID> = []        // Geräte mit Stumm-/Lautstärke-Listener
     private var quietUntil = Date().addingTimeInterval(3)  // kein Pausieren/Popup direkt nach Start
     private var manualUntil = Date.distantPast              // Wechsel per Klick im Menü → kein Schutz nötig
+    private var guardQuietUntil = Date.distantPast           // Lautstärke-Events bis dahin ignorieren (eigene/macOS-Änderungen)
+    private var lastPlayed: [String: Date] = [:]           // Spotify/Musik: zuletzt spielend gesehen (nur diese 2 IDs)
+    private var settleUntil = Date.distantPast             // Kopfhörer starten gerade → noch keine Taps bauen (Issue #2)
     private var wantBluetooth: String?                      // gerade verbundene Kopfhörer → sofort dorthin wechseln
     private var timer: Timer?
     private var meterTimer: Timer?
@@ -131,7 +134,14 @@ final class Mixer: ObservableObject {
 
     func selectOutput(_ id: AudioDeviceID) {
         manualUntil = Date().addingTimeInterval(2)
-        Devices.setDefaultOutput(id)
+        // Erst unsere Umleitungen (auch Mess-Taps bei offenem Menü) am alten Gerät abbauen, dann wechseln.
+        // Sonst meldet ihr Stopp macOS „App will die AirPods“ (audioaccessoryd: Routing request Hijack) und
+        // macOS schaltet sofort zurück auf die AirPods – Klick auf „Mac“ musste man 3× machen (Log 2026-11-19 19:58).
+        settleUntil = Date().addingTimeInterval(0.6)   // in der Lücke nichts neu bauen
+        teardownAll()
+        tapQueue.async {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { Devices.setDefaultOutput(id) }
+        }
     }
 
     /// Ausgaben in der Reihenfolge der Prioritätsliste (Unbekannte hinten).
@@ -179,7 +189,11 @@ final class Mixer: ObservableObject {
 
     func refreshBluetooth() {
         guard settings.showBluetooth, CBManager.authorization == .allowedAlways else { bluetooth = []; return }
-        let list = Bluetooth.shared.pairedAudio().filter { !$0.connected }
+        // Nicht nach „verbunden“ filtern: AirPods am iPhone gelten für den Mac oft weiter als verbunden
+        // (Verbindung für den automatischen Wechsel bleibt) – entscheidend ist, ob es hier eine Ausgabe gibt (Issue #2).
+        let list = Bluetooth.shared.pairedAudio().filter { bt in
+            !outputs.contains { $0.uid.uppercased().hasPrefix(bt.id.uppercased()) }
+        }
         if list != bluetooth { bluetooth = list }
     }
 
@@ -187,11 +201,20 @@ final class Mixer: ObservableObject {
         guard connecting == nil else { return }
         connecting = dev.id
         wantBluetooth = dev.id
+        log.notice("Bluetooth verbinden (schon verbunden: \(dev.connected ? "ja" : "nein", privacy: .public))")
         Bluetooth.shared.connect(dev.id) { [weak self] ok in
             guard let self else { return }
             self.connecting = nil
             if !ok { self.wantBluetooth = nil; self.lastError = "„\(dev.name)“ konnte nicht verbunden werden. Ist das Case offen?" }
             self.refreshBluetooth()
+            // Verbunden, aber keine Ausgabe am Mac → spielt weiter am iPhone. Nicht still scheitern.
+            guard ok else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                guard let self, self.wantBluetooth == dev.id else { return }
+                self.wantBluetooth = nil
+                log.notice("Bluetooth verbunden, aber keine Ausgabe am Mac")
+                self.lastError = "„\(dev.name)“ ist verbunden, spielt aber noch woanders. Im Kontrollzentrum → Ton auswählen."
+            }
         }
     }
 
@@ -227,6 +250,7 @@ final class Mixer: ObservableObject {
     /// Nach 0,5 s noch einmal, falls macOS den Wert erst nach dem Wechsel setzt.
     private func capVolume(_ id: AudioDeviceID, again: Bool = true) {
         let limit: Float = 0.3
+        guardQuietUntil = max(guardQuietUntil, Date().addingTimeInterval(1))   // eigene Änderung ≠ Lautstärke-Taste
         if let v = Devices.volume(id), v > limit { setVolume(device: id, limit) }
         else if Devices.volume(id) == nil, settings.softMaster > limit { settings.softMaster = limit }
         guard again else { return }
@@ -248,12 +272,22 @@ final class Mixer: ObservableObject {
         defaultInput = Devices.defaultInput
         if defaultOutput != 0, listened.insert(defaultOutput).inserted {
             // Stumm/Lautstärke per Tastatur oder Kontrollzentrum sofort im Symbol zeigen (nicht erst beim nächsten Tick).
-            for sel in [kAudioDevicePropertyMute, kAudioDevicePropertyVolumeScalar] {
-                CA.listen(defaultOutput, sel, CA.output) { [weak self] in self?.refreshVolumes() }
-            }
+            let id = defaultOutput
+            CA.listen(id, kAudioDevicePropertyMute, CA.output) { [weak self] in self?.refreshVolumes() }
+            CA.listen(id, kAudioDevicePropertyVolumeScalar, CA.output) { [weak self] in self?.outputVolumeChanged(id) }
         }
         refreshVolumes()
         learnDevices()
+    }
+
+    /// Lautstärke-Tasten (oder Regler) während „Pausiert/Ton aus“ = man will hören → Schutz aufheben und weiterspielen.
+    /// Offizieller Weg ohne Bedienungshilfen-Recht: nur die Lautstärke-Änderung am Gerät beobachten.
+    /// Eigene Änderungen (30-%-Deckel) und das Wiederherstellen der Geräte-Lautstärke durch macOS direkt nach dem Wechsel zählen nicht.
+    private func outputVolumeChanged(_ id: AudioDeviceID) {
+        refreshVolumes()
+        guard id == defaultOutput, switchGuard != nil, Date() > guardQuietUntil else { return }
+        log.notice("Lautstärke geändert → Schutz aufgehoben")
+        releaseGuard()
     }
 
     private func refreshVolumes() {
@@ -275,6 +309,7 @@ final class Mixer: ObservableObject {
         let beforeUIDs = knownUIDs
         knownUIDs = Set(outputs.map(\.uid))
         for u in beforeUIDs.subtracting(knownUIDs) { goneAt[u] = Date() }
+        goneAt = goneAt.filter { Date().timeIntervalSince($0.value) < 60 }   // nur die letzten 15 s zählen – nicht ewig sammeln
         // Wirklich neu = vorher nicht da und nicht nur kurz weg gewesen (AirPods wechseln beim Umschalten oft die ID).
         let fresh = outputs.filter { !beforeUIDs.contains($0.uid) && Date().timeIntervalSince(goneAt[$0.uid] ?? .distantPast) > 15 }
         let defaultGone = oldDefaultUID.map { !knownUIDs.contains($0) } ?? false
@@ -331,6 +366,9 @@ final class Mixer: ObservableObject {
         let automatic = Date() > quietUntil && (!manual || crossing)
         log.notice("Ausgabe → \(self.currentOutput?.name ?? "?", privacy: .private) [\(isHead ? "Kopfhörer" : "Lautsprecher", privacy: .public)] (\(manual ? "Klick" : "von selbst", privacy: .public)\(crossing ? ", Kopfhörer-Wechsel" : "", privacy: .public)) → Schutz: \(automatic ? "ja" : "nein", privacy: .public)")
         if case .muted(let id) = switchGuard, id != defaultOutput { Devices.setMute(id, false); switchGuard = nil }
+        // Taps direkt beim Start der AirPods lassen Spotifys Ton-Start dort ~14 s hängen (Log: StartIOThread 0x3C) →
+        // erst bauen, wenn das Gerät läuft. Solange spielen andere Apps unbearbeitet (Kopfhörer, also privat).
+        if isHead { settleUntil = Date().addingTimeInterval(2) }
         if automatic { protectAfterSwitch() }
         if toSpeakers { capVolume(defaultOutput) }
         rebuildAll(after: 0.3)
@@ -341,21 +379,47 @@ final class Mixer: ObservableObject {
     private func protectAfterSwitch() {
         guard settings.switchAction != .nothing, let dev = currentOutput,
               !dev.isHeadphones || settings.pauseOnHeadphones else { return }
-        let carried = switchGuard?.paused ?? []   // schon pausierte Player nicht vergessen (Weiterspielen)
+        // Schon pausierte Player nicht vergessen (Weiterspielen) – auch die, die macOS selbst angehalten hat, als die
+        // Kopfhörer kurz davor weggingen (AirPods → iPhone → zurück: sonst kein „Weiterspielen“, Issue #2).
+        let playing = Set(apps.filter(\.isPlaying).map(\.id))
+        let recent = lastPlayed.filter { Date().timeIntervalSince($0.value) < 8 && !playing.contains($0.key) }.keys
+        var carried = switchGuard?.paused ?? []
+        for id in recent.sorted() where !carried.contains(id) { carried.append(id) }
         guard !carried.isEmpty || apps.contains(where: \.isPlaying) else { log.notice("Schutz: nichts spielt"); return }
         releaseGuard(resume: false)
+        log.notice("Ausgabewechsel → Schutz aktiv")
+        // macOS stellt die Geräte-Lautstärke wieder her; AirPods gleichen sie beim Verbinden oft noch 1–2 s lang ab.
+        guardQuietUntil = max(guardQuietUntil, Date().addingTimeInterval(dev.isHeadphones ? 3 : 1.5))
         if carried.isEmpty && settings.switchAction == .mute && !dev.isHeadphones && Devices.canMute(dev.id) {
             Devices.setMute(dev.id, true)
             switchGuard = .muted(dev.id)
-        } else {
-            // Kopfhörer, Gerät ohne Stumm-Schalter oder „Musik pausieren“: Player anhalten und
-            // alles andere per Umleitung stumm – so bleibt es still, auch wenn Pausieren nicht klappt.
-            switchGuard = .soft(paused: carried + MediaControl.pauseAll())
+            apply()
+            showGuardPopup(dev)
+            return
         }
+        // Kopfhörer, Gerät ohne Stumm-Schalter oder „Musik pausieren“: alles per Umleitung stumm (sofort) und
+        // Player anhalten. AppleScript im Hintergrund – hängt Spotify, friert sonst die Menüleiste ein (Security-Audit).
+        switchGuard = .soft(paused: carried)
+        apply()
+        MediaControl.pauseAll { [weak self] ids in
+            guard let self else { return }
+            switch self.switchGuard {
+            case .soft(let p):
+                var all = p
+                for id in ids where !all.contains(id) { all.append(id) }
+                self.switchGuard = .soft(paused: all)
+                self.showGuardPopup(dev)
+            case nil:
+                MediaControl.resume(ids)   // schon „Weiterspielen“ geklickt, während pausiert wurde
+            case .muted:
+                break
+            }
+        }
+    }
+
+    private func showGuardPopup(_ dev: AudioDevice) {
         let paused = !(switchGuard?.paused.isEmpty ?? true)
         let (title, button) = paused ? ("Pausiert", "Weiterspielen") : ("Ton aus", "Ton an")
-        log.notice("Ausgabewechsel → Schutz aktiv")
-        apply()
         NotchPopup.shared.show(symbol: dev.isHeadphones ? dev.symbol : "speaker.slash.fill", title: title, subtitle: "Ausgabe gewechselt zu \(dev.name)",
                                action: (button, { [weak self] in self?.releaseGuard() }), duration: .infinity)
     }
@@ -363,13 +427,16 @@ final class Mixer: ObservableObject {
     /// „Ton an“: Stumm aufheben und ggf. pausierte Player weiterspielen lassen.
     func releaseGuard(resume: Bool = true) {
         guard let g = switchGuard else { return }
+        log.notice("Schutz aufgehoben (\(resume ? "Weiterspielen/Ton an" : "neuer Schutz", privacy: .public))")
         switchGuard = nil
         NotchPopup.shared.hide()
-        switch g {
-        case .muted(let id): Devices.setMute(id, false)
-        case .soft(let p): if resume { MediaControl.resume(p) }
+        if case .muted(let id) = g { Devices.setMute(id, false) }
+        apply()   // Schutz-Taps abbauen (läuft auf tapQueue)
+        // Erst weiterspielen, wenn die Taps wirklich weg sind: Startet Spotify, während coreaudiod unser Aggregate
+        // am selben Gerät abbaut, hängt der Start bei AirPods bis ~5 s (Issue #2, Log: StartIOThread Error 0x3C).
+        if resume, case .soft(let p) = g, !p.isEmpty {
+            tapQueue.async { MediaControl.resume(p) }
         }
-        apply()
     }
 
     /// Ausgabe kurz auf ein anderes Gerät und zurück – derselbe Effekt wie „Monitor neu einstecken“.
@@ -425,12 +492,16 @@ final class Mixer: ObservableObject {
         }
         for (k, g) in groups where g.playing { seen.insert(k) }
         seen.formIntersection(groups.keys)
+        // Beendete Apps vergessen (sonst wachsen die Tabellen über Tage).
+        loudness = loudness.filter { groups[$0.key] != nil }
+        restarts = restarts.filter { groups[$0.key] != nil }
 
         apps = groups.filter { seen.contains($0.key) }
             .map { AudioApp(id: $0.key, name: $0.value.name, icon: $0.value.icon,
                             processIDs: $0.value.ids.sorted(), isPlaying: $0.value.playing, usesMic: $0.value.mic) }
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         callActive = anyMic
+        for app in apps where app.isPlaying && MediaControl.handles(app.id) { lastPlayed[app.id] = Date() }
         apply()
         watchdog()
         updateMeterTaps()
@@ -527,6 +598,7 @@ final class Mixer: ObservableObject {
             guard pending[app.id] == nil else { continue }
             if let old = taps.removeValue(forKey: app.id) { tapQueue.async { old.stop() } }
             if let f = failed[app.id], Date().timeIntervalSince(f) < 5 { continue }
+            if Date() < settleUntil { continue }   // der Sekunden-Tick baut danach
             build(app, output: out, gain: gain, setting: s)
         }
         for (k, t) in taps where !wanted.contains(k) {
@@ -553,7 +625,7 @@ final class Mixer: ObservableObject {
                         self.taps[id] = t
                         self.failed[id] = nil
                         self.lastError = nil
-                        log.info("Tap an: \(id, privacy: .public) → \(out.name, privacy: .public)")
+                        log.info("Tap an: \(id, privacy: .public) → \(out.name, privacy: .private)")
                         self.apply()   // inzwischen geänderte Werte übernehmen / Überflüssiges abbauen
                     case .failure(let error):
                         self.failed[id] = Date()
@@ -620,7 +692,7 @@ final class Mixer: ObservableObject {
     /// Bei offenem Menü bekommt jede spielende App ohne Umleitung einen Mess-Tap (Original bleibt hörbar),
     /// damit man sieht, woher Ton kommt, und die lautesten oben stehen.
     private func updateMeterTaps() {
-        guard menuVisible, let out = currentOutput else { return }
+        guard menuVisible, Date() >= settleUntil, let out = currentOutput else { return }
         let want = Dictionary(apps.filter { $0.isPlaying && taps[$0.id] == nil && !meterFailed.contains($0.id) }
                                 .map { ($0.id, $0.processIDs) }, uniquingKeysWith: { a, _ in a })
         for (id, t) in meterTaps where want[id] != t.processIDs || t.outputUID != out.uid {

@@ -81,7 +81,9 @@ enum Devices {
         let scope = input ? CA.input : CA.output
         let els = volumeElements(id, scope)
         guard !els.isEmpty else { return nil }
+        // Treiberwerte nicht blind glauben: NaN/Inf würde später beim Anzeigen (Int(...)) abstürzen.
         let vals = els.compactMap { CA.get(id, kAudioDevicePropertyVolumeScalar, scope, $0, initial: Float32(0)) }
+            .filter(\.isFinite).map { min(max($0, 0), 1) }
         return vals.isEmpty ? nil : vals.reduce(0, +) / Float(vals.count)
     }
 

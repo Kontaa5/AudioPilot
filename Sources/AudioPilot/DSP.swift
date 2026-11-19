@@ -250,7 +250,10 @@ final class DSPState: @unchecked Sendable {
         params.peakBits.store(peak.bitPattern, ordering: .relaxed)
         params.reductionBits.store((comp ? gr : 0).bitPattern, ordering: .relaxed)
         // Filter nach NaN/Inf zurücksetzen, damit nichts hängen bleibt.
-        if !(z[0].isFinite && z[39].isFinite && gr.isFinite && limGain.isFinite) {
+        // Alle 40 Zustände prüfen – sonst bleibt ein mittleres EQ-Band nach einem NaN dauerhaft stumm.
+        var ok = gr.isFinite && limGain.isFinite
+        for k in 0..<40 where !z[k].isFinite { ok = false; break }
+        if !ok {
             z.update(repeating: 0, count: 40); gr = 0; limGain = 1
         }
     }

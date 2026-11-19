@@ -37,10 +37,14 @@ enum IconStore {
         guard let img = sanitize(src), let url else { return false }
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let tmp = url.deletingLastPathComponent().appendingPathComponent(".menu-icon.tmp.png")
+        _ = try? FileManager.default.removeItem(at: tmp)   // evtl. Symlink/Rest entfernen (löscht nur den Link, nie das Ziel)
         guard let dest = CGImageDestinationCreateWithURL(tmp as CFURL, UTType.png.identifier as CFString, 1, nil) else { return false }
         CGImageDestinationAddImage(dest, img, nil)
         guard CGImageDestinationFinalize(dest) else { return false }
-        _ = try? FileManager.default.removeItem(at: url)
+        // Atomar ersetzen: scheitert es, bleibt das alte Symbol erhalten.
+        if FileManager.default.fileExists(atPath: url.path) {
+            return (try? FileManager.default.replaceItemAt(url, withItemAt: tmp)) != nil
+        }
         return (try? FileManager.default.moveItem(at: tmp, to: url)) != nil
     }
 

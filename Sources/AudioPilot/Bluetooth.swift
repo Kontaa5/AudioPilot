@@ -21,6 +21,7 @@ struct BTDevice: Identifiable, Equatable {
 final class Bluetooth: NSObject {
     static let shared = Bluetooth()
     private var done: ((Bool) -> Void)?
+    private var attempt = 0
 
     func pairedAudio() -> [BTDevice] {
         guard let list = IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] else { return [] }
@@ -34,7 +35,16 @@ final class Bluetooth: NSObject {
     func connect(_ address: String, completion: @escaping (Bool) -> Void) {
         guard done == nil, let d = IOBluetoothDevice(addressString: address) else { completion(false); return }
         done = completion
-        if d.openConnection(self) != kIOReturnSuccess { finish(false) }
+        attempt += 1
+        let a = attempt
+        if d.openConnection(self) != kIOReturnSuccess { finish(false); return }
+        // Ist die Verbindung schon offen (z. B. AirPods am iPhone), kommt evtl. kein Rückruf – nicht ewig „verbindet …“.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.attempt == a, self.done != nil else { return }
+                self.finish(IOBluetoothDevice(addressString: address)?.isConnected() ?? false)
+            }
+        }
     }
 
     @objc func connectionComplete(_ device: IOBluetoothDevice!, status: IOReturn) {

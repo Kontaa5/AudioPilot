@@ -38,8 +38,8 @@ private struct GeneralTab: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Toggle(isOn: $mixer.settings.pauseOnHeadphones) {
-                    Text("Beim Wechsel auf Kopfhörer pausieren")
-                    Text("Z. B. AirPods verbinden: Spotify und Musik halten an, andere Apps bleiben still bis „Weiterspielen“.")
+                    Text("Beim Wechsel auf AirPods/Kopfhörer pausieren")
+                    Text("Z. B. AirPods verbinden oder vom iPhone zurück: Spotify und Musik halten an, andere Apps bleiben still bis „Weiterspielen“. Aus: es spielt einfach weiter.")
                 }
                     .disabled(mixer.settings.switchAction == .nothing)
             } header: { Text("Schutz beim Gerätewechsel") }
@@ -147,7 +147,7 @@ private struct SmallIcon: View {
     init(_ symbol: String, help: String, action: @escaping () -> Void) { self.symbol = symbol; self.help = help; self.action = action }
     var body: some View {
         Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 10, weight: .semibold)).frame(width: 22, height: 22)
+            Image(systemName: symbol).font(.system(size: 10, weight: .semibold)).frame(width: 22, height: 22).contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
         .help(help)
