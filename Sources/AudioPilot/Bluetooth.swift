@@ -22,6 +22,7 @@ final class Bluetooth: NSObject {
     static let shared = Bluetooth()
     private var done: ((Bool) -> Void)?
     private var attempt = 0
+    private var pending: String?
 
     func pairedAudio() -> [BTDevice] {
         guard let list = IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] else { return [] }
@@ -35,6 +36,7 @@ final class Bluetooth: NSObject {
     func connect(_ address: String, completion: @escaping (Bool) -> Void) {
         guard done == nil, let d = IOBluetoothDevice(addressString: address) else { completion(false); return }
         done = completion
+        pending = address
         attempt += 1
         let a = attempt
         if d.openConnection(self) != kIOReturnSuccess { finish(false); return }
@@ -48,7 +50,12 @@ final class Bluetooth: NSObject {
     }
 
     @objc func connectionComplete(_ device: IOBluetoothDevice!, status: IOReturn) {
-        MainActor.assumeIsolated { finish(status == kIOReturnSuccess) }
+        let addr = device?.addressString
+        MainActor.assumeIsolated {
+            // Später Rückruf eines alten Versuchs darf keinen neuen beenden.
+            guard addr == nil || addr?.lowercased() == pending?.lowercased() else { return }
+            finish(status == kIOReturnSuccess)
+        }
     }
 
     private func finish(_ ok: Bool) {

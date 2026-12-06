@@ -52,6 +52,11 @@ final class Mixer: ObservableObject {
     @Published var settings = Settings.load() {
         didSet {
             guard settings != oldValue else { return }
+            // Kleinerer Max-Boost gilt sofort auch für schon gespeicherte App-Lautstärken.
+            if settings.maxBoost < oldValue.maxBoost {
+                let mb = settings.maxBoost
+                settings.apps = settings.apps.mapValues { var a = $0; a.volume = min(a.volume, mb); return a }
+            }
             settings.save()
             if settings.iconTemplate != oldValue.iconTemplate { reloadIcon() }
             apply()
@@ -86,6 +91,9 @@ final class Mixer: ObservableObject {
     private var quietUntil = Date().addingTimeInterval(3)  // kein Pausieren/Popup direkt nach Start
     private var manualUntil = Date.distantPast              // Wechsel per Klick im Menü → kein Schutz nötig
     private var guardQuietUntil = Date.distantPast           // Lautstärke-Events bis dahin ignorieren (eigene/macOS-Änderungen)
+    private var guardBaseVolume: Float?                      // Lautstärke beim Schutz-Start; nur eine echte Änderung hebt ihn auf
+    private var guardToken = 0
+    private var guardMuted: AudioDeviceID?                   // weicher Schutz: zusätzlich Hardware-Stumm an diesem Gerät                               // Popup-Knopf gehört zu genau einem Schutz (alter Knopf = wirkungslos)
     private var lastPlayed: [String: Date] = [:]           // Spotify/Musik: zuletzt spielend gesehen (nur diese 2 IDs)
     private var settleUntil = Date.distantPast             // Kopfhörer starten gerade → noch keine Taps bauen (Issue #2)
     private var wantBluetooth: String?                      // gerade verbundene Kopfhörer → sofort dorthin wechseln
@@ -237,9 +245,9 @@ final class Mixer: ObservableObject {
     private func reloadIcon() { customIcon = IconStore.load(template: settings.iconTemplate) }
     func selectInput(_ id: AudioDeviceID) { Devices.setDefaultInput(id) }
 
-    func setVolume(device id: AudioDeviceID, _ v: Float) {
+    func setVolume(device id: AudioDeviceID, _ v: Float, syncMute: Bool = true) {
         if volumes[id] != nil {
-            Devices.setVolume(id, v)
+            Devices.setVolume(id, v, syncMute: syncMute)
             volumes[id] = v
         } else if id == defaultOutput {
             settings.softMaster = v
@@ -251,7 +259,7 @@ final class Mixer: ObservableObject {
     private func capVolume(_ id: AudioDeviceID, again: Bool = true) {
         let limit: Float = 0.3
         guardQuietUntil = max(guardQuietUntil, Date().addingTimeInterval(1))   // eigene Änderung ≠ Lautstärke-Taste
-        if let v = Devices.volume(id), v > limit { setVolume(device: id, limit) }
+        if let v = Devices.volume(id), v > limit { setVolume(device: id, limit, syncMute: false) }
         else if Devices.volume(id) == nil, settings.softMaster > limit { settings.softMaster = limit }
         guard again else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
@@ -285,7 +293,12 @@ final class Mixer: ObservableObject {
     /// Eigene Änderungen (30-%-Deckel) und das Wiederherstellen der Geräte-Lautstärke durch macOS direkt nach dem Wechsel zählen nicht.
     private func outputVolumeChanged(_ id: AudioDeviceID) {
         refreshVolumes()
-        guard id == defaultOutput, switchGuard != nil, Date() > guardQuietUntil else { return }
+        guard id == defaultOutput, switchGuard != nil else { return }
+        let v = Devices.volume(id)
+        // Eigene Änderungen (Deckel) und das Wiederherstellen durch macOS gleich nach dem Wechsel = neuer Ausgangswert.
+        if Date() <= guardQuietUntil || guardBaseVolume == nil { guardBaseVolume = v; return }
+        // Nur eine echte Änderung zählt – manche Treiber melden „geändert“ ohne neuen Wert (Security-Audit 2026-12).
+        guard let v, let base = guardBaseVolume, abs(v - base) > 0.004 else { return }
         log.notice("Lautstärke geändert → Schutz aufgehoben")
         releaseGuard()
     }
@@ -336,11 +349,15 @@ final class Mixer: ObservableObject {
                 // Nur wenn das gewählte Gerät weg ist oder das wichtigste neu dazukommt – sonst bleibt die eigene Wahl
                 // (vorher: jedes Geräte-Flackern → zurück zu den AirPods, Issue #2).
                 Devices.setDefaultOutput(best.id)   // automatisch → Schutz greift in defaultChanged
+                // Sofort behandeln: ein gleich folgendes „Anstoßen“ (Monitor) setzt quietUntil und würde den Schutz sonst
+                // überspringen (Security-Audit 2026-12).
+                self.defaultChanged()
             }
             for dev in added where self.outputs.contains(where: { $0.uid == dev.uid }) {
                 let active = Devices.defaultOutput == dev.id
                 // Monitor über Hub/DisplayPort: oft „ausgewählt, aber stumm“ → einmal anstoßen.
-                if active && dev.isMonitor && self.settings.autoHeal { self.nudge() }
+                // Nicht während eines Schutzes: das Anstoßen spielt sonst kurz ungeschützt auf einem anderen Gerät (Security-Audit 2026-12).
+                if active && dev.isMonitor && self.settings.autoHeal && self.switchGuard == nil { self.nudge() }
                 guard self.settings.notchPopup, self.switchGuard == nil else { continue }
                 if active {
                     NotchPopup.shared.show(symbol: dev.symbol, title: dev.name, subtitle: "Verbunden")
@@ -365,7 +382,9 @@ final class Mixer: ObservableObject {
         let manual = Date() <= manualUntil
         let automatic = Date() > quietUntil && (!manual || crossing)
         log.notice("Ausgabe → \(self.currentOutput?.name ?? "?", privacy: .private) [\(isHead ? "Kopfhörer" : "Lautsprecher", privacy: .public)] (\(manual ? "Klick" : "von selbst", privacy: .public)\(crossing ? ", Kopfhörer-Wechsel" : "", privacy: .public)) → Schutz: \(automatic ? "ja" : "nein", privacy: .public)")
-        if case .muted(let id) = switchGuard, id != defaultOutput { Devices.setMute(id, false); switchGuard = nil }
+        // Beim „Anstoßen“ (kurz weg und zurück) bleibt der Schutz stehen; sonst Stumm aufheben und Popup weg (Security-Audit 2026-12).
+        if !healing, case .muted(let id) = switchGuard, id != defaultOutput { Devices.setMute(id, false); switchGuard = nil; NotchPopup.shared.hide() }
+        if !healing, let m = guardMuted, m != defaultOutput { Devices.setMute(m, false); guardMuted = nil }   // altes Gerät nicht stumm lassen
         // Taps direkt beim Start der AirPods lassen Spotifys Ton-Start dort ~14 s hängen (Log: StartIOThread 0x3C) →
         // erst bauen, wenn das Gerät läuft. Solange spielen andere Apps unbearbeitet (Kopfhörer, also privat).
         if isHead { settleUntil = Date().addingTimeInterval(2) }
@@ -390,6 +409,8 @@ final class Mixer: ObservableObject {
         log.notice("Ausgabewechsel → Schutz aktiv")
         // macOS stellt die Geräte-Lautstärke wieder her; AirPods gleichen sie beim Verbinden oft noch 1–2 s lang ab.
         guardQuietUntil = max(guardQuietUntil, Date().addingTimeInterval(dev.isHeadphones ? 3 : 1.5))
+        guardBaseVolume = Devices.volume(dev.id)
+        guardToken &+= 1
         if carried.isEmpty && settings.switchAction == .mute && !dev.isHeadphones && Devices.canMute(dev.id) {
             Devices.setMute(dev.id, true)
             switchGuard = .muted(dev.id)
@@ -400,7 +421,15 @@ final class Mixer: ObservableObject {
         // Kopfhörer, Gerät ohne Stumm-Schalter oder „Musik pausieren“: alles per Umleitung stumm (sofort) und
         // Player anhalten. AppleScript im Hintergrund – hängt Spotify, friert sonst die Menüleiste ein (Security-Audit).
         switchGuard = .soft(paused: carried)
+        // Zusätzlich Hardware-Stumm, wo möglich (Wunsch 2026-12-06): still, auch wenn Umleitungen fehlen
+        // (z. B. „Systemaudio-Aufnahme“ nach Neubau noch nicht bestätigt) oder gerade neu gebaut werden.
+        if !dev.isHeadphones, Devices.canMute(dev.id), !Devices.isMuted(dev.id) {
+            Devices.setMute(dev.id, true)
+            // Nur merken, wenn es wirklich stumm ist – sonst hielte der Sekunden-Tick es für „selbst entstummt“.
+            if Devices.isMuted(dev.id) { guardMuted = dev.id }
+        }
         apply()
+        let token = guardToken
         MediaControl.pauseAll { [weak self] ids in
             guard let self else { return }
             switch self.switchGuard {
@@ -408,7 +437,7 @@ final class Mixer: ObservableObject {
                 var all = p
                 for id in ids where !all.contains(id) { all.append(id) }
                 self.switchGuard = .soft(paused: all)
-                self.showGuardPopup(dev)
+                if self.guardToken == token { self.showGuardPopup(dev) }   // später Rückruf eines älteren Schutzes: nur merken
             case nil:
                 MediaControl.resume(ids)   // schon „Weiterspielen“ geklickt, während pausiert wurde
             case .muted:
@@ -421,7 +450,10 @@ final class Mixer: ObservableObject {
         let paused = !(switchGuard?.paused.isEmpty ?? true)
         let (title, button) = paused ? ("Pausiert", "Weiterspielen") : ("Ton aus", "Ton an")
         NotchPopup.shared.show(symbol: dev.isHeadphones ? dev.symbol : "speaker.slash.fill", title: title, subtitle: "Ausgabe gewechselt zu \(dev.name)",
-                               action: (button, { [weak self] in self?.releaseGuard() }), duration: .infinity)
+                               action: (button, { [weak self, token = guardToken] in
+                                   guard let self, self.guardToken == token else { return }   // Knopf eines alten Schutzes
+                                   self.releaseGuard()
+                               }), duration: .infinity)
     }
 
     /// „Ton an“: Stumm aufheben und ggf. pausierte Player weiterspielen lassen.
@@ -429,8 +461,10 @@ final class Mixer: ObservableObject {
         guard let g = switchGuard else { return }
         log.notice("Schutz aufgehoben (\(resume ? "Weiterspielen/Ton an" : "neuer Schutz", privacy: .public))")
         switchGuard = nil
+        guardBaseVolume = nil
         NotchPopup.shared.hide()
         if case .muted(let id) = g { Devices.setMute(id, false) }
+        if let m = guardMuted { Devices.setMute(m, false); guardMuted = nil }
         apply()   // Schutz-Taps abbauen (läuft auf tapQueue)
         // Erst weiterspielen, wenn die Taps wirklich weg sind: Startet Spotify, während coreaudiod unser Aggregate
         // am selben Gerät abbaut, hängt der Start bei AirPods bis ~5 s (Issue #2, Log: StartIOThread Error 0x3C).
@@ -462,7 +496,7 @@ final class Mixer: ObservableObject {
         restarts.removeAll()
         lastError = nil
         refreshDevices()
-        if outputs.count > 1 { nudge() } else { rebuildAll(after: 0.3) }
+        if outputs.count > 1 && switchGuard == nil { nudge() } else { rebuildAll(after: 0.3) }
     }
 
     // MARK: Apps
@@ -473,14 +507,19 @@ final class Mixer: ObservableObject {
         if mode != micMode { micMode = mode }
         // Selbst entstummt (Tastatur, Kontrollzentrum) → Schutz ist erledigt.
         if case .muted(let id) = switchGuard, !Devices.isMuted(id) { switchGuard = nil; NotchPopup.shared.hide() }
+        // Weicher Schutz: selbst entstummt (Stumm-Taste, Regler) = man will hören → wie „Weiterspielen“.
+        if let m = guardMuted, !Devices.isMuted(m) {
+            guardMuted = nil
+            if switchGuard != nil { log.notice("Selbst entstummt → Schutz aufgehoben"); releaseGuard() }
+        }
         let running = NSWorkspace.shared.runningApplications
         conflictApp = running.compactMap { $0.bundleIdentifier.flatMap { Self.conflicting[$0] } }.first
 
         let regular = running.filter { $0.activationPolicy == .regular }
         var groups: [String: (name: String, icon: NSImage?, ids: [AudioObjectID], playing: Bool, mic: Bool)] = [:]
         var anyMic = false
-        let me = Bundle.main.bundleIdentifier ?? "com.gabrielsuntinger.SoundController"
-        for p in AudioProc.all() where p.pid != getpid() && p.bundleID != me {
+        // Nur per PID ausschließen: eine fremde App mit unserer Bundle-ID darf sich nicht vor dem Schutz verstecken.
+        for p in AudioProc.all() where p.pid != getpid() {
             guard let app = resolve(p, regular: regular) else { continue }
             // Nur echte Apps (oder der FaceTime-Dienst) zählen als Anruf – nicht Siri-Erkennung o. Ä.
             if p.isInput && (app.isRegular || Self.callServices.contains(p.bundleID)) { anyMic = true }
@@ -545,8 +584,12 @@ final class Mixer: ObservableObject {
         guard !id.isEmpty, id.count <= 512 else { return }
         var s = setting(id)
         change(&s)
-        s.volume = abs(s.volume - 1) < 0.01 ? 1 : min(max(s.volume, 0), settings.maxBoost)
+        // Gleiche Grenzen wie `Settings.clamp` beim Laden (auch NaN, EQ, Ausgabe-UID, max. 500 Apps).
+        s.volume = !s.volume.isFinite ? 1 : abs(s.volume - 1) < 0.01 ? 1 : min(max(s.volume, 0), settings.maxBoost)
         s.comp.clamp()
+        s.eq.bands = (0..<10).map { i in i < s.eq.bands.count && s.eq.bands[i].isFinite ? min(max(s.eq.bands[i], -12), 12) : 0 }
+        if let u = s.deviceUID, u.isEmpty || u.count > 512 { s.deviceUID = nil }
+        if settings.apps[id] == nil, settings.apps.count >= 500, !s.isDefault { return }
         settings.apps[id] = s.isDefault ? nil : s
     }
 

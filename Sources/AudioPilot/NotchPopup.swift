@@ -46,11 +46,17 @@ final class NotchPopup {
         if let l = screen.auxiliaryTopLeftArea, let r = screen.auxiliaryTopRightArea {
             notchWidth = min(max(screen.frame.width - l.width - r.width, 120), 300)
         }
+        let armedAt = Date().addingTimeInterval(0.6)
         let m = PopupModel(notch: NSSize(width: notchWidth, height: notch),
                            open: NSSize(width: notchWidth + 2 * PopupModel.wing, height: notch))
         let view = PopupView(model: m, symbol: symbol, title: title, subtitle: subtitle,
                              actionTitle: action?.title,
-                             onAction: { [weak self] in action?.run(); self?.hide() },
+                             onAction: { [weak self] in
+                                 // Popup springt neben der Menüleiste auf: ein Klick, der eigentlich einem Menüleisten-Symbol galt,
+                                 // darf nicht „Weiterspielen“ auslösen → Knopf erst nach 0,6 s scharf (✕ geht sofort). Security-Audit 2026-12.
+                                 guard Date() >= armedAt else { return }
+                                 action?.run(); self?.hide()
+                             },
                              onClose: { [weak self] in self?.hide() })
         // Platz für Schultern und Schatten rundherum.
         let size = NSSize(width: m.open.width + 2 * PopupModel.shoulder + 40, height: m.open.height + 24)

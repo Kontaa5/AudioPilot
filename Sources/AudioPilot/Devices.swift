@@ -8,7 +8,17 @@ struct AudioDevice: Identifiable, Hashable {
     let isInput: Bool
 
     var isMonitor: Bool { transport == kAudioDeviceTransportTypeDisplayPort || transport == kAudioDeviceTransportTypeHDMI }
-    var isHeadphones: Bool { ["airpods", "airpodspro", "airpodsmax", "headphones"].contains(symbol) }
+    /// Kopfhörer = privat (Schutz pausiert nur, kein Stumm/Deckel). Nur wenn sicher (Wunsch 2026-12-06): AirPods/Beats per
+    /// Bluetooth oder Name sagt klar „Kopfhörer/Headset/Buds“. Sonst (z. B. Bluetooth-Lautsprecher) = Lautsprecher → stumm + 30 %.
+    var isHeadphones: Bool {
+        guard !isInput else { return false }
+        let n = name.lowercased()
+        let bt = transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
+        if n.contains("airpods") || n.contains("beats") { return bt }
+        guard bt || transport == kAudioDeviceTransportTypeBuiltIn || transport == kAudioDeviceTransportTypeUSB else { return false }
+        return Self.headphoneWords.contains { n.contains($0) }
+    }
+    private static let headphoneWords = ["kopfhörer", "headphone", "headset", "earbuds", "buds", "wh-1000", "wf-1000", "quietcomfort"]
 
     /// Alle Symbole, die `symbol` liefern kann (Whitelist für gespeicherte Geräte).
     static let symbols: Set<String> = ["airpodsmax", "airpodspro", "airpods", "laptopcomputer", "mic.fill", "headphones",
@@ -22,9 +32,10 @@ struct AudioDevice: Identifiable, Hashable {
         if isInput {
             return transport == kAudioDeviceTransportTypeBuiltIn ? "laptopcomputer" : "mic.fill"
         }
+        if isHeadphones { return "headphones" }
         switch transport {
         case kAudioDeviceTransportTypeBuiltIn: return "laptopcomputer"
-        case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE: return "headphones"
+        case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE: return "speaker.wave.2.fill"
         case kAudioDeviceTransportTypeDisplayPort, kAudioDeviceTransportTypeHDMI: return "display"
         case kAudioDeviceTransportTypeAirPlay: return "airplayaudio"
         case kAudioDeviceTransportTypeUSB: return "cable.connector"
@@ -87,11 +98,12 @@ enum Devices {
         return vals.isEmpty ? nil : vals.reduce(0, +) / Float(vals.count)
     }
 
-    static func setVolume(_ id: AudioDeviceID, _ v: Float, input: Bool = false) {
+    /// `syncMute: false` = nur Lautstärke (30-%-Deckel darf einen Schutz-Stumm nicht aufheben, Security-Audit 2026-12).
+    static func setVolume(_ id: AudioDeviceID, _ v: Float, input: Bool = false, syncMute: Bool = true) {
         let scope = input ? CA.input : CA.output
         let v = min(max(v, 0), 1)
         for el in volumeElements(id, scope) { CA.set(id, kAudioDevicePropertyVolumeScalar, scope, el, Float32(v)) }
-        if CA.settable(id, kAudioDevicePropertyMute, scope) {
+        if syncMute, CA.settable(id, kAudioDevicePropertyMute, scope) {
             CA.set(id, kAudioDevicePropertyMute, scope, CA.main, UInt32(v == 0 ? 1 : 0))
         }
     }
@@ -107,7 +119,9 @@ enum Devices {
     }
 
     static func nominalRate(_ id: AudioDeviceID) -> Double {
-        CA.get(id, kAudioDevicePropertyNominalSampleRate, initial: Float64(48000)) ?? 48000
+        // Treiberwert prüfen: NaN/Inf/Unsinn → 48 kHz (sonst Filter/Limiter mit kaputter Abtastrate).
+        let r = CA.get(id, kAudioDevicePropertyNominalSampleRate, initial: Float64(48000)) ?? 48000
+        return r.isFinite && (8000...768_000).contains(r) ? r : 48000
     }
 }
 

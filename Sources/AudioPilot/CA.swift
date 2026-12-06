@@ -45,8 +45,11 @@ enum CA {
         var size: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(obj, &a, 0, nil, &size) == noErr, size > 0 else { return [] }
         var arr = [T](repeating: initial, count: Int(size) / MemoryLayout<T>.stride)
+        guard !arr.isEmpty else { return [] }
+        // Kapazität = tatsächliche Array-Größe (nicht die gemeldete), damit nie über das Array hinaus geschrieben wird.
+        size = UInt32(arr.count * MemoryLayout<T>.stride)
         guard AudioObjectGetPropertyData(obj, &a, 0, nil, &size, &arr) == noErr else { return [] }
-        return arr
+        return Array(arr.prefix(Int(size) / MemoryLayout<T>.stride))
     }
 
     static func string(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector,
