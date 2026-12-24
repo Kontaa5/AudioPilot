@@ -18,6 +18,13 @@ struct AudioDevice: Identifiable, Hashable {
         guard bt || transport == kAudioDeviceTransportTypeBuiltIn || transport == kAudioDeviceTransportTypeUSB else { return false }
         return Self.headphoneWords.contains { n.contains($0) }
     }
+    /// AirPods/Beats per Bluetooth: macOS verteilt sie selbst zwischen iPhone und Mac (automatisches Umschalten).
+    /// Sie automatisch als Ausgabe zu wählen, holt sie vom iPhone weg – das soll nur auf Klick passieren.
+    var isAppleBluetooth: Bool {
+        let n = name.lowercased()
+        let bt = transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
+        return !isInput && bt && (n.contains("airpods") || n.contains("beats"))
+    }
     private static let headphoneWords = ["kopfhörer", "headphone", "headset", "earbuds", "buds", "wh-1000", "wf-1000", "quietcomfort"]
 
     /// Alle Symbole, die `symbol` liefern kann (Whitelist für gespeicherte Geräte).

@@ -158,8 +158,13 @@ final class Mixer: ObservableObject {
         return outputs.enumerated().sorted { (rank[$0.element.uid] ?? 1000 + $0.offset) < (rank[$1.element.uid] ?? 1000 + $1.offset) }.map(\.element)
     }
 
+    /// Wichtigstes Gerät für den automatischen Wechsel. AirPods/Beats nie automatisch wählen (Wunsch 2026-12-24):
+    /// das holte sie vom iPhone weg, sobald sie am Mac auftauchten. macOS schaltet sie selbst um, wenn am Mac etwas
+    /// spielt, sonst per Klick (Menü/Kontrollzentrum).
     private func bestOutput() -> AudioDevice? {
-        for k in settings.priority { if let d = outputs.first(where: { $0.uid == k.uid }) { return d } }
+        for k in settings.priority {
+            if let d = outputs.first(where: { $0.uid == k.uid }), !d.isAppleBluetooth { return d }
+        }
         return nil
     }
 

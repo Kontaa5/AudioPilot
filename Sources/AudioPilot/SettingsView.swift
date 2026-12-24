@@ -86,7 +86,7 @@ private struct DevicesTab: View {
             Section {
                 Toggle(isOn: $mixer.settings.autoSwitch) {
                     Text("Automatisch zum wichtigsten Gerät wechseln")
-                    Text("Kommt ein Gerät weiter oben dazu (oder fällt das aktuelle weg), wird dorthin gewechselt.")
+                    Text("Kommt ein Gerät weiter oben dazu (oder fällt das aktuelle weg), wird dorthin gewechselt. AirPods/Beats nicht – die schaltet macOS selbst um (sonst würden sie dem iPhone weggenommen).")
                 }
                 ForEach(Array(mixer.settings.priority.enumerated()), id: \.element.uid) { i, d in
                     PriorityRow(rank: i + 1, device: d,
