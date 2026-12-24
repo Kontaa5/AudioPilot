@@ -100,7 +100,7 @@ Eigene macOS-Menüleisten-App zur Tonsteuerung, inspiriert von **FineTune** und 
 
 ## Stand (2026-12-24)
 
-- Gepusht bis `33f9509` (GitHub `main`). Lokal neu: Punkt 31 (AirPods nicht automatisch wählen), **noch nicht gepusht**. Installiert und läuft (0 Netzwerk-Sockets).
+- Punkt 31 (AirPods nicht automatisch wählen, `65593dc`) ist installiert und läuft (0 Netzwerk-Sockets); Push auf GitHub `main` am 2026-12-24 vom Nutzer freigegeben. Nutzer probiert es aus und gibt weitere Anweisungen.
 - **Nutzer testet im Alltag** (AirPods ab/an, Bluetooth-Lautsprecher, Monitor anstecken, Lautstärke-Tasten). Bei Auffälligkeiten Log ansehen (unten „Logs“).
 - Offen: „50 %“-Frage aus Issue #2 (Deckel 30 % → 50 %?), keine LICENSE, Offenlegung/Impressum wegen Coffee-Link, Name/Marke (bleibt vorerst, nicht kommerziell). Kleine Härtungen siehe Punkt 30.
 - Audit-Berichte (außerhalb des Repos): `~/security-audit-skill/sound-controller/run-1/REPORT.md`, `NEEDS-VALIDATION.md`.
